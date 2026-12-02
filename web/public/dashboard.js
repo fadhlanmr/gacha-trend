@@ -34,7 +34,7 @@ const platName = (p) => PLATFORM_NAME[p] ?? p;
 const platMark = (p) => `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${PLATFORM_LOGO[p] ?? ""}</svg>`;
 
 const state = {
-  games: [], labels: {}, gameTotals: {}, gameSeries: {}, gamePlats: {},
+  games: [], labels: {}, gameComparison: {},
   allRows: [], posts: [], buzz: null, platform: "all", days: 7, mode: "platform",
   game: "", postsError: false,
 };
@@ -175,8 +175,7 @@ function renderBoard() {
   $("board").querySelectorAll(".ptile").forEach((el) => {
     if (el.dataset.p === focusedPlatform) el.focus({ preventScroll: true });
     el.onclick = () => {
-      state.platform = state.platform === el.dataset.p ? "all" : el.dataset.p;
-      renderAll();
+      navigate({ platform: state.platform === el.dataset.p ? "all" : el.dataset.p });
     };
   });
 }
@@ -293,19 +292,31 @@ function renderGames(filter = $("q").value) {
   const list = state.games.filter((g) => g.includes(needle) || (state.labels[g] ?? "").toLowerCase().includes(needle));
   $("gameCount").textContent = list.length;
   if (!list.length) return void ($("gameList").innerHTML = '<p class="empty">No games match that filter.</p>');
-  const entries = list.map((g) => [g, state.gameTotals[g] || 0]).sort((a, b) => b[1] - a[1]);
-  $("gameList").innerHTML = entries.map(([g, v]) => {
-    const plats = (state.gamePlats[g] ?? []).map((p) => `<span class="mark" style="background:${platColor(p)}" title="${esc(platName(p))}"></span>`).join(" ");
+  const entries = list.map((g) => [g, state.gameComparison[g]]).sort((a, b) => {
+    const left = a[1]?.total ?? -Infinity;
+    const right = b[1]?.total ?? -Infinity;
+    return left === right ? 0 : left > right ? -1 : 1;
+  });
+  $("gameList").innerHTML = entries.map(([g, comparison]) => {
+    const plats = (comparison?.plats ?? []).map((p) => `<span class="mark" style="background:${platColor(p)}" title="${esc(platName(p))}"></span>`).join(" ");
     const initials = (state.labels[g] ?? g).split(/[\s:-]+/).map((word) => word[0]).slice(0, 3).join("");
-    const hasData = (state.gameSeries[g] ?? []).length > 0;
+    const hasViews = comparison?.total != null;
+    const detail = !comparison ? "Activity unavailable" : plats ? `${plats} <span>Official channels</span>` : "No captures yet";
+    const value = hasViews
+      ? `<strong title="${fmtFull(comparison.total)} views gained in ${state.days} days">${fmt(comparison.total)}</strong>${sparkline(comparison.series, cssVar("--brand"))}`
+      : `<strong${plats ? ' title="View counts unavailable"' : ""}>—</strong>`;
     return `<button class="grow" data-game="${esc(g)}" aria-current="${state.game === g}" aria-label="View ${esc(state.labels[g] ?? g)} dashboard">
       <span class="game-icon" aria-hidden="true">${esc(initials)}</span>
-      <span><span class="gname">${esc(state.labels[g] ?? g)}</span><span class="gsub">${plats ? `${plats} <span>Official channels</span>` : "No captures yet"}</span></span>
-      <span class="gv"><strong title="${fmtFull(v)} views gained in ${state.days} days">${hasData ? fmt(v) : "—"}</strong>${sparkline(state.gameSeries[g] || [], cssVar("--brand"))}</span>
+      <span><span class="gname">${esc(state.labels[g] ?? g)}</span><span class="gsub">${detail}</span></span>
+      <span class="gv">${value}</span>
     </button>`;
   }).join("");
   $("gameList").querySelectorAll(".grow").forEach((el) => {
-    el.onclick = () => { $("game").value = el.dataset.game; load(); };
+    el.onclick = () => {
+      if (el.dataset.game === state.game) return;
+      $("game").focus();
+      navigate({ game: el.dataset.game, platform: "all" });
+    };
   });
 }
 
@@ -364,6 +375,9 @@ function renderAll() {
   const { by, dates } = buildSeries(rows);
   $("gameTitle").textContent = state.labels[state.game] ?? "Social activity";
   $("scope").textContent = state.platform === "all" ? "All platforms" : platName(state.platform);
+  $("chartMode").querySelectorAll("button").forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.m === state.mode));
+  });
   renderSummary(dates, by, rows);
   renderBoard();
   renderChart(dates, by, rows);
@@ -386,10 +400,53 @@ function showError(message) {
   $("status").textContent = "Activity unavailable";
 }
 
-async function load() {
-  const game = $("game").value;
-  if (!state.games.includes(game)) return;
-  const days = Number($("days").value);
+function readFilters() {
+  const params = new URLSearchParams(location.search);
+  const game = params.get("game");
+  const days = params.get("days");
+  const mode = params.get("view");
+  const platform = params.get("platform");
+  return {
+    game: state.games.includes(game) ? game : state.games[0],
+    days: ["7", "14", "30"].includes(days) ? Number(days) : 7,
+    mode: ["platform", "total", "gain"].includes(mode) ? mode : "platform",
+    platform: Object.hasOwn(PLATFORM_NAME, platform) ? platform : "all",
+  };
+}
+
+function navigate(changes) {
+  const filters = { ...readFilters(), ...changes };
+  const url = new URL(location.href);
+  const params = {
+    game: filters.game === state.games[0] ? null : filters.game,
+    days: filters.days === 7 ? null : filters.days,
+    view: filters.mode === "platform" ? null : filters.mode,
+    platform: filters.platform === "all" ? null : filters.platform,
+  };
+  for (const [key, value] of Object.entries(params)) {
+    if (value == null) url.searchParams.delete(key);
+    else url.searchParams.set(key, value);
+  }
+  if (url.href !== location.href) history.pushState(null, "", url);
+  return applyFilters(filters);
+}
+
+function applyFilters(filters = readFilters(), refresh = false) {
+  const { game, days, platform, mode } = filters;
+  if (!game) return;
+  $("game").value = game;
+  $("days").value = String(days);
+  if (refresh || loadController || game !== state.game || days !== state.days || $("status").dataset.state !== "ready") {
+    return load(filters);
+  }
+  const activePlatform = state.allRows.some((row) => row.platform === platform) ? platform : "all";
+  if (activePlatform === state.platform && mode === state.mode) return;
+  state.platform = activePlatform;
+  state.mode = mode;
+  renderAll();
+}
+
+async function load({ game, days, platform, mode }) {
   const version = ++loadVersion;
   loadController?.abort();
   loadController = new AbortController();
@@ -400,27 +457,25 @@ async function load() {
   $("status").textContent = `Loading ${state.labels[game] ?? game} activity…`;
   try {
     const query = new URLSearchParams({ game, days: String(days) });
+    const trendRequest = j(`/api/trend?${query}`, signal);
     const [trend, posts, comparison] = await Promise.all([
-      j(`/api/trend?${query}`, signal),
+      trendRequest,
       j(`/api/posts?${query}&limit=6`, signal).catch((e) => {
         if (e.name === "AbortError") throw e;
         return { rows: [], failed: true };
       }),
-      loadComparison(days, signal),
+      loadComparison(game, days, trendRequest, signal),
     ]);
     if (version !== loadVersion) return;
-    if (state.game !== game) state.platform = "all";
     state.game = game;
     state.allRows = trend.rows ?? [];
-    // A platform may disappear when changing the time window.
-    if (!state.allRows.some((r) => r.platform === state.platform)) state.platform = "all";
+    state.platform = state.allRows.some((r) => r.platform === platform) ? platform : "all";
+    state.mode = mode;
     state.buzz = trend.buzz;
     state.posts = posts.rows ?? [];
     state.postsError = Boolean(posts.failed);
     state.days = days;
-    state.gameTotals = Object.fromEntries(comparison.map(([g, o]) => [g, o.total]));
-    state.gameSeries = Object.fromEntries(comparison.map(([g, o]) => [g, o.series]));
-    state.gamePlats = Object.fromEntries(comparison.map(([g, o]) => [g, o.plats]));
+    state.gameComparison = Object.fromEntries(comparison);
     $("gamesDescription").textContent = `Observed view gains in the last ${days} days`;
     const stamp = state.allRows.reduce((a, r) => (r.last_updated > a ? r.last_updated : a), "");
     $("status").dataset.state = "ready";
@@ -431,16 +486,24 @@ async function load() {
     renderAll();
   } catch (e) {
     if (version !== loadVersion || e.name === "AbortError") return;
+    loadController.abort();
     state.game = game;
+    state.days = days;
+    state.mode = mode;
     state.allRows = [];
     state.posts = [];
     state.buzz = null;
     state.platform = "all";
     state.postsError = true;
+    state.gameComparison = {};
+    $("gamesDescription").textContent = "Comparison unavailable";
     renderAll();
     showError("Could not load this game’s activity. Check your connection and try again.");
   } finally {
-    if (version === loadVersion) setLoading(false);
+    if (version === loadVersion) {
+      loadController = null;
+      setLoading(false);
+    }
   }
 }
 
@@ -462,16 +525,19 @@ function setTheme(dark) {
   if (state.game) renderAll();
 }
 
-async function loadComparison(days, signal) {
+async function loadComparison(game, days, trendRequest, signal) {
   return Promise.all(state.games.map(async (g) => {
-    const d = await j(`/api/trend?game=${encodeURIComponent(g)}&days=${days}`, signal).catch((e) => {
+    const request = g === game ? trendRequest : j(`/api/trend?game=${encodeURIComponent(g)}&days=${days}`, signal);
+    const d = await request.catch((e) => {
       if (e.name === "AbortError") throw e;
       return null;
     });
-    const rows = d?.rows ?? [];
+    if (!d) return [g, null];
+    const rows = d.rows ?? [];
     const { by, dates } = buildSeries(rows);
+    const totals = windowTotals(rows);
     return [g, {
-      total: windowTotals(rows).views,
+      total: totals.hasViews ? totals.views : null,
       series: dates.map((x) => by[x].views_gained),
       plats: [...new Set(rows.map((r) => r.platform))],
     }];
@@ -496,7 +562,7 @@ async function init() {
       setLoading(false);
       return;
     }
-    await load();
+    await applyFilters();
   } catch {
     $("game").innerHTML = '<option value="">Games unavailable</option>';
     $("game").disabled = true;
@@ -508,17 +574,17 @@ async function init() {
 
 updateThemeButton();
 $("theme").onclick = () => setTheme(!isDark());
-$("game").onchange = load;
-$("days").onchange = load;
+$("game").onchange = () => navigate({ game: $("game").value, platform: "all" });
+$("days").onchange = () => navigate({ days: Number($("days").value) });
 $("q").oninput = (e) => renderGames(e.target.value);
 $("chartMode").querySelectorAll("button").forEach((b) => {
-  b.onclick = () => {
-    state.mode = b.dataset.m;
-    $("chartMode").querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
-    if (state.game) renderAll();
-  };
+  b.onclick = () => navigate({ mode: b.dataset.m });
 });
-$("clearPlat").onclick = () => { state.platform = "all"; renderAll(); };
-$("refresh").onclick = () => state.games.length ? load() : init();
-$("retry").onclick = () => $("game").disabled ? init() : load();
+$("clearPlat").onclick = () => {
+  $("board").querySelector('.ptile[aria-pressed="true"]')?.focus({ preventScroll: true });
+  return navigate({ platform: "all" });
+};
+$("refresh").onclick = () => state.games.length ? applyFilters(readFilters(), true) : init();
+$("retry").onclick = $("refresh").onclick;
+window.addEventListener("popstate", () => applyFilters());
 init();

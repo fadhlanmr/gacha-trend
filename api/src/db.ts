@@ -101,41 +101,48 @@ export async function getTrend(db: D1Database, game: string, days: number) {
   return results;
 }
 
-const HASHTAG = /#[\p{L}\p{N}_]+/gu;
+const HASHTAG = /#[\p{L}\p{M}\p{N}_]+/gu;
 
-// Titles punctuate inconsistently ("Honkai: Star Rail" vs "Honkai Star Rail"),
-// so compare on letters/digits/# only. Keeps the hashtag marker meaningful.
-const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}#\s]+/gu, "").replace(/\s+/g, " ").trim();
+const normalize = (text: string) => text.toLowerCase().normalize("NFC");
+const words = (text: string) => text.replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
 
 // Keyword counts + auto-discovered hashtags, deduped by post so repeated
 // collections do not inflate the numbers.
 export async function getBuzz(db: D1Database, game: string, days: number, keywords: string[], limit = 10) {
   const { results } = await db.prepare(
-    `SELECT title FROM (
-       SELECT post_id, title, MAX(captured_at) AS captured_at
+    `WITH ranked AS (
+       SELECT title, ROW_NUMBER() OVER (
+         PARTITION BY platform, post_id ORDER BY captured_at DESC, id DESC
+       ) AS rn
        FROM snapshots WHERE game = ? AND captured_at >= date('now', ?)
-       GROUP BY platform, post_id
-     )`
+     ) SELECT title FROM ranked WHERE rn = 1`
   ).bind(game, windowModifier(days)).all<{ title: string }>();
 
   const counts: Record<string, number> = {};
   const keyed = keywords
-    .map((display) => ({ display, key: norm(display) }))
+    .map((display) => {
+      const term = normalize(display.trim());
+      const isHashtag = term.startsWith("#");
+      return { display, isHashtag, key: isHashtag ? term : words(term) };
+    })
     .filter((k) => k.key.length > 0);
   for (const k of keyed) counts[k.display] = 0;
 
   const terms: Record<string, number> = {};
   for (const r of results ?? []) {
-    const title = r.title ?? "";
-    const nTitle = norm(title);
-    for (const k of keyed) if (nTitle.includes(k.key)) counts[k.display]++;
-    for (const m of title.matchAll(HASHTAG)) {
-      const tag = m[0].toLowerCase();
+    const title = normalize(r.title);
+    const titleWords = ` ${words(title)} `;
+    const tags = new Set(Array.from(title.matchAll(HASHTAG), (match) => match[0]));
+    for (const k of keyed) {
+      const matches = k.isHashtag ? tags.has(k.key) : titleWords.includes(` ${k.key} `);
+      if (matches) counts[k.display]++;
+    }
+    for (const tag of tags) {
       terms[tag] = (terms[tag] ?? 0) + 1;
     }
   }
 
-  const top = Object.entries(terms).sort((a, b) => b[1] - a[1]).slice(0, limit);
+  const top = Object.entries(terms).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "en")).slice(0, limit);
   return { samples: results?.length ?? 0, counts, terms: Object.fromEntries(top) };
 }
 

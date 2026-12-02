@@ -58,6 +58,26 @@ test("UTC window boundaries, real corrections and per-platform IDs are preserved
   sql.close();
 });
 
+test("Topics counts distinct posts using their newest in-window title", async () => {
+  const { add, db, sql } = database();
+  try {
+    add({ post: "a", captured: day(-1), title: "An older title #obsolete" });
+    add({ post: "a", captured: day(0), title: "Superseded in the same batch #obsolete" });
+    add({ post: "a", captured: day(0), title: "Trailer—Genshin Impact #Genshin #genshin #βeta" });
+    add({ post: "a", platform: "x", captured: day(0), title: "GENSHIN IMPACT #genshin #beta" });
+    add({ post: "b", captured: day(0), title: "Genshin impactful #genshin_trailer #HoYoverseFan" });
+    add({ post: "c", captured: day(-7), title: "Genshin Impact #genshin #before" });
+    add({ game: "honkai-star-rail", post: "a", captured: day(0), title: "#genshin #othergame" });
+
+    const buzz = await getBuzz(db, "genshin-impact", 7, ["Genshin Impact", "#genshin", "HoYoverse"]);
+    assert.equal(buzz.samples, 3);
+    assert.deepEqual(buzz.counts, { "Genshin Impact": 2, "#genshin": 2, HoYoverse: 0 });
+    assert.deepEqual(Object.entries(buzz.terms), [
+      ["#genshin", 2], ["#beta", 1], ["#genshin_trailer", 1], ["#hoyoversefan", 1], ["#βeta", 1],
+    ]);
+  } finally { sql.close(); }
+});
+
 test("YouTube discovers multiple upload pages and refreshes videos that left the feed", async () => {
   const { add, db, sql } = database();
   add({ post: "previously-tracked", captured: day(-120), views: 400 });
